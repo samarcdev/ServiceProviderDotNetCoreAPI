@@ -13,7 +13,7 @@ public class AppDbContext : DbContext
     {
     }
  
-    public DbSet<User> Users { get; set; }
+    public virtual DbSet<User> Users { get; set; }
     public DbSet<AdminStateAssignment> AdminStateAssignments { get; set; }
     public DbSet<Banner> Banners { get; set; }
     public DbSet<BookingRequest> BookingRequests { get; set; }
@@ -25,7 +25,7 @@ public class AppDbContext : DbContext
     public DbSet<Document> Documents { get; set; }
     public DbSet<ProviderService> ProviderServices { get; set; }
     public DbSet<RoleTermsCondition> RoleTermsConditions { get; set; }
-    public DbSet<Role> Roles { get; set; }
+    public virtual DbSet<Role> Roles { get; set; }
     public DbSet<ServicePrice> ServicePrices { get; set; }
     public DbSet<ServiceProviderVerification> ServiceProviderVerifications { get; set; }
     public DbSet<Service> Services { get; set; }
@@ -38,7 +38,7 @@ public class AppDbContext : DbContext
     public DbSet<UsersAddress> UsersAddresses { get; set; }
     public DbSet<UsersExtraInfo> UsersExtraInfos { get; set; }
     public DbSet<UserStatus> UserStatuses { get; set; }
-    public DbSet<VerificationStatus> VerificationStatuses { get; set; }
+    public virtual DbSet<VerificationStatus> VerificationStatuses { get; set; }
     public DbSet<ServiceProviderLeaveDay> ServiceProviderLeaveDays { get; set; }
     public DbSet<Rating> Ratings { get; set; }
     public DbSet<BookingAssignment> BookingAssignments { get; set; }
