@@ -18,10 +18,12 @@ namespace APIServiceManagement.Infrastructure.Services;
 public class BookingService : IBookingService
 {
     private readonly AppDbContext _context;
+    private readonly IProviderAvailabilityService _providerAvailabilityService;
 
-    public BookingService(AppDbContext context)
+    public BookingService(AppDbContext context, IProviderAvailabilityService providerAvailabilityService)
     {
         _context = context;
+        _providerAvailabilityService = providerAvailabilityService;
     }
 
     private async Task<int> GetStatusIdByCodeAsync(string code, CancellationToken cancellationToken = default)
@@ -50,7 +52,71 @@ public class BookingService : IBookingService
         return statuses.ToDictionary(s => s.Code, s => s.Id);
     }
 
-    public async Task<ServiceResult> GetAllAvailableServicesAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Filters services based on service provider leave status when customer is logged in.
+    /// Logic: 
+    /// - If service has only one provider and that provider is on leave, exclude the service
+    /// - If service has multiple providers, include it only if at least one provider is not on leave
+    /// </summary>
+    private async Task<List<int>> FilterServicesByProviderLeaveStatusAsync(List<int> serviceIds, CancellationToken cancellationToken = default)
+    {
+        if (serviceIds == null || serviceIds.Count == 0)
+        {
+            return new List<int>();
+        }
+
+        var checkDate = DateTime.UtcNow.Date;
+
+        // Get all service providers for these services
+        var serviceProviderMapping = await _context.ProviderServices
+            .AsNoTracking()
+            .Where(ps => ps.IsActive && serviceIds.Contains(ps.ServiceId))
+            .GroupBy(ps => ps.ServiceId)
+            .Select(g => new
+            {
+                ServiceId = g.Key,
+                ProviderIds = g.Select(ps => ps.UserId).Distinct().ToList()
+            })
+            .ToListAsync(cancellationToken);
+
+        // Get all providers who are on leave today
+        var allProviderIds = serviceProviderMapping.SelectMany(m => m.ProviderIds).Distinct().ToList();
+        var providersOnLeave = await _context.ServiceProviderLeaveDays
+            .AsNoTracking()
+            .Where(l => allProviderIds.Contains(l.ServiceProviderId) && l.LeaveDate.Date == checkDate)
+            .Select(l => l.ServiceProviderId)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        var providersOnLeaveSet = providersOnLeave.ToHashSet();
+
+        // Filter services based on provider availability
+        var availableServiceIds = new List<int>();
+        foreach (var mapping in serviceProviderMapping)
+        {
+            var providerIds = mapping.ProviderIds;
+            var availableProviders = providerIds.Where(p => !providersOnLeaveSet.Contains(p)).ToList();
+
+            // If service has only one provider and that provider is on leave, exclude the service
+            if (providerIds.Count == 1 && providersOnLeaveSet.Contains(providerIds[0]))
+            {
+                continue;
+            }
+
+            // If service has multiple providers, include it only if at least one provider is not on leave
+            if (providerIds.Count > 1 && availableProviders.Count == 0)
+            {
+                continue;
+            }
+
+            // Service is available (either has multiple providers with at least one available, or single provider not on leave)
+            availableServiceIds.Add(mapping.ServiceId);
+        }
+
+        return availableServiceIds;
+    }
+
+    public async Task<ServiceResult> GetAllAvailableServicesAsync(Guid? customerId = null, CancellationToken cancellationToken = default)
     {
         var services = await _context.Services
             .AsNoTracking()
@@ -58,9 +124,32 @@ public class BookingService : IBookingService
             .Include(service => service.Category)
             .ToListAsync(cancellationToken);
 
+        // If customer is logged in, filter services based on service provider leave status
+        if (customerId.HasValue)
+        {
+            var serviceIdsToFilter = services.Select(s => s.Id).ToList();
+            var availableServiceIds = await FilterServicesByProviderLeaveStatusAsync(serviceIdsToFilter, cancellationToken);
+            services = services.Where(s => availableServiceIds.Contains(s.Id)).ToList();
+        }
+
+        // Get prices for all services
+        var serviceIds = services.Select(service => service.Id).ToList();
+        var allServicePrices = await _context.ServicePrices
+            .AsNoTracking()
+            .Where(price => price.IsActive && price.ServiceId.HasValue && serviceIds.Contains(price.ServiceId.Value))
+            .ToListAsync(cancellationToken);
+
+        var servicePrices = allServicePrices
+            .GroupBy(price => price.ServiceId!.Value)
+            .ToDictionary(
+                group => group.Key,
+                group => group.OrderByDescending(price => price.EffectiveFrom).First().Charges
+            );
+
         var response = new ServiceAvailabilityResponse
         {
             Success = true,
+            AnyProviderAvailableInPincode = true,
             Services = services.Select(service => new ServiceAvailabilityItem
             {
                 ServiceId = service.Id.ToString(),
@@ -73,7 +162,9 @@ public class BookingService : IBookingService
                 CategoryIcon = service.Category?.Icon,
                 CategoryName = service.Category?.CategoryName ?? "Uncategorized",
                 IsAvailable = true,
-                CalculatedPrice = 0,
+                HasAvailableProvider = true,
+                CanBook = true,
+                CalculatedPrice = servicePrices.TryGetValue(service.Id, out var price) ? price : 0,
                 PriceRating = 1
             }).ToList()
         };
@@ -81,7 +172,111 @@ public class BookingService : IBookingService
         return ServiceResult.Ok(response);
     }
 
-    public async Task<ServiceResult> GetAvailableServicesByPincodeAsync(string pincode, CancellationToken cancellationToken = default)
+    public async Task<ServiceResult> GetTopBookedServicesAsync(int days = 90, int limit = 24, Guid? customerId = null, CancellationToken cancellationToken = default)
+    {
+        var lookbackDays = days <= 0 ? 90 : Math.Min(days, 365);
+        var takeLimit = limit <= 0 ? 24 : Math.Min(limit, 100);
+        var sinceDate = DateTime.UtcNow.AddDays(-lookbackDays);
+
+        var cancelledStatusId = await _context.BookingStatuses
+            .AsNoTracking()
+            .Where(s => s.IsActive && s.Code == BookingStatusCodes.Cancelled)
+            .Select(s => (int?)s.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        var topServiceCounts = await _context.BookingRequests
+            .AsNoTracking()
+            .Where(booking =>
+                booking.CreatedAt >= sinceDate &&
+                (!cancelledStatusId.HasValue || booking.StatusId != cancelledStatusId.Value))
+            .GroupBy(booking => booking.ServiceId)
+            .Select(group => new
+            {
+                ServiceId = group.Key,
+                BookingCount = group.Count()
+            })
+            .OrderByDescending(item => item.BookingCount)
+            .Take(takeLimit)
+            .ToListAsync(cancellationToken);
+
+        var topServiceIds = topServiceCounts
+            .Select(item => item.ServiceId)
+            .ToList();
+
+        if (topServiceIds.Count == 0)
+        {
+            topServiceIds = await _context.Services
+                .AsNoTracking()
+                .Where(service => service.IsActive)
+                .OrderBy(service => service.ServiceName)
+                .Select(service => service.Id)
+                .Take(takeLimit)
+                .ToListAsync(cancellationToken);
+        }
+
+        var services = await _context.Services
+            .AsNoTracking()
+            .Include(service => service.Category)
+            .Where(service => service.IsActive && topServiceIds.Contains(service.Id))
+            .ToListAsync(cancellationToken);
+
+        var serviceIdOrder = topServiceIds
+            .Select((serviceId, index) => new { serviceId, index })
+            .ToDictionary(item => item.serviceId, item => item.index);
+
+        var orderedServices = services
+            .OrderBy(service => serviceIdOrder.TryGetValue(service.Id, out var index) ? index : int.MaxValue)
+            .ToList();
+
+        // If customer is logged in, filter services based on service provider leave status
+        if (customerId.HasValue)
+        {
+            var serviceIdsToFilter = orderedServices.Select(s => s.Id).ToList();
+            var availableServiceIds = await FilterServicesByProviderLeaveStatusAsync(serviceIdsToFilter, cancellationToken);
+            orderedServices = orderedServices.Where(s => availableServiceIds.Contains(s.Id)).ToList();
+        }
+
+        var serviceIds = orderedServices.Select(service => service.Id).ToList();
+        var allServicePrices = await _context.ServicePrices
+            .AsNoTracking()
+            .Where(price => price.IsActive && price.ServiceId.HasValue && serviceIds.Contains(price.ServiceId.Value))
+            .ToListAsync(cancellationToken);
+
+        var servicePrices = allServicePrices
+            .GroupBy(price => price.ServiceId!.Value)
+            .ToDictionary(
+                group => group.Key,
+                group => group.OrderByDescending(price => price.EffectiveFrom).First().Charges
+            );
+
+        var response = new ServiceAvailabilityResponse
+        {
+            Success = true,
+            Message = "Top booked services",
+            AnyProviderAvailableInPincode = true,
+            Services = orderedServices.Select(service => new ServiceAvailabilityItem
+            {
+                ServiceId = service.Id.ToString(),
+                ServiceName = service.ServiceName,
+                Description = service.Description,
+                CategoryId = service.CategoryId ?? 0,
+                Image = string.IsNullOrWhiteSpace(service.Image) ? null : service.Image,
+                Icon = string.IsNullOrWhiteSpace(service.Icon) ? null : service.Icon,
+                CategoryImage = service.Category?.Image,
+                CategoryIcon = service.Category?.Icon,
+                CategoryName = service.Category?.CategoryName ?? "Uncategorized",
+                IsAvailable = true,
+                HasAvailableProvider = true,
+                CanBook = true,
+                CalculatedPrice = servicePrices.TryGetValue(service.Id, out var price) ? price : 0,
+                PriceRating = 1
+            }).ToList()
+        };
+
+        return ServiceResult.Ok(response);
+    }
+
+    public async Task<ServiceResult> GetAvailableServicesByPincodeAsync(string pincode, Guid? customerId = null, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(pincode))
         {
@@ -105,13 +300,26 @@ public class BookingService : IBookingService
             });
         }
 
-        var serviceIdsInPincode = await _context.ServiceProviderPincodePreferences
+        var businessDate = DateTime.UtcNow.Date;
+        var activeProviderIdsInPincode = await _providerAvailabilityService
+            .GetActiveProvidersByPincodeAsync(normalizedPincode, businessDate, cancellationToken);
+
+        if (activeProviderIdsInPincode.Count == 0)
+        {
+            return ServiceResult.Ok(new ServiceAvailabilityResponse
+            {
+                Success = true,
+                Pincode = normalizedPincode,
+                AnyProviderAvailableInPincode = false,
+                Message = "No providers currently available in your area.",
+                Services = new List<ServiceAvailabilityItem>()
+            });
+        }
+
+        var serviceIdsInPincode = await _context.ProviderServices
             .AsNoTracking()
-            .Where(pref => pref.Pincode == normalizedPincode)
-            .Join(_context.ProviderServices.AsNoTracking().Where(ps => ps.IsActive),
-                pref => pref.UserId,
-                ps => ps.UserId,
-                (pref, ps) => ps.ServiceId)
+            .Where(ps => ps.IsActive && activeProviderIdsInPincode.Contains(ps.UserId))
+            .Select(ps => ps.ServiceId)
             .Distinct()
             .ToListAsync(cancellationToken);
 
@@ -119,8 +327,10 @@ public class BookingService : IBookingService
         {
             return ServiceResult.Ok(new ServiceAvailabilityResponse
             {
-                Success = false,
-                Message = "No services are currently available in your area. Please try a different pincode.",
+                Success = true,
+                Pincode = normalizedPincode,
+                AnyProviderAvailableInPincode = false,
+                Message = "No services are currently available in your area.",
                 Services = new List<ServiceAvailabilityItem>()
             });
         }
@@ -131,10 +341,32 @@ public class BookingService : IBookingService
             .Where(s => s.IsActive && serviceIdsInPincode.Contains(s.Id))
             .ToListAsync(cancellationToken);
 
+        var serviceIdsToCount = services.Select(s => s.Id).ToList();
+        var providerCounts = await _providerAvailabilityService.GetActiveProviderCountsByServiceIdsAndPincodeAsync(
+            serviceIdsToCount,
+            normalizedPincode,
+            businessDate,
+            cancellationToken);
+
+        // Get prices for all services
+        var serviceIds = services.Select(service => service.Id).ToList();
+        var allServicePrices = await _context.ServicePrices
+            .AsNoTracking()
+            .Where(price => price.IsActive && price.ServiceId.HasValue && serviceIds.Contains(price.ServiceId.Value))
+            .ToListAsync(cancellationToken);
+
+        var servicePrices = allServicePrices
+            .GroupBy(price => price.ServiceId!.Value)
+            .ToDictionary(
+                group => group.Key,
+                group => group.OrderByDescending(price => price.EffectiveFrom).First().Charges
+            );
+
         var response = new ServiceAvailabilityResponse
         {
             Success = true,
             Pincode = normalizedPincode,
+            AnyProviderAvailableInPincode = true,
             Services = services.Select(service => new ServiceAvailabilityItem
             {
                 ServiceId = service.Id.ToString(),
@@ -146,8 +378,10 @@ public class BookingService : IBookingService
                 CategoryImage = service.Category?.Image,
                 CategoryIcon = service.Category?.Icon,
                 CategoryName = service.Category?.CategoryName ?? "Uncategorized",
-                IsAvailable = true,
-                CalculatedPrice = 0,
+                IsAvailable = providerCounts.TryGetValue(service.Id, out var count) && count > 0,
+                HasAvailableProvider = providerCounts.TryGetValue(service.Id, out var availableCount) && availableCount > 0,
+                CanBook = providerCounts.TryGetValue(service.Id, out var canBookCount) && canBookCount > 0,
+                CalculatedPrice = servicePrices.TryGetValue(service.Id, out var price) ? price : 0,
                 PriceRating = 1 // Default price rating
             }).ToList(),
             Message = $"{services.Count} service(s) available in your area"
@@ -178,13 +412,25 @@ public class BookingService : IBookingService
             });
         }
 
-        
+        var activeProviders = await _providerAvailabilityService.GetActiveProvidersByPincodeAsync(
+            normalizedPincode,
+            DateTime.UtcNow.Date,
+            cancellationToken);
+
+        var availableServicesCount = await _context.ProviderServices
+            .AsNoTracking()
+            .Where(ps => ps.IsActive && activeProviders.Contains(ps.UserId))
+            .Select(ps => ps.ServiceId)
+            .Distinct()
+            .CountAsync(cancellationToken);
 
         return ServiceResult.Ok(new PincodeValidationResponse
         {
             Valid = true,
-            AvailableServicesCount = 0,
-            Message = $"now services available in this pincode"
+            AvailableServicesCount = availableServicesCount,
+            Message = availableServicesCount > 0
+                ? $"{availableServicesCount} service(s) available in this pincode"
+                : "No providers currently available in this pincode"
         });
     }
 
@@ -279,21 +525,18 @@ public class BookingService : IBookingService
             });
         }
 
-        var isAvailable = await _context.ServiceProviderPincodePreferences
-            .AsNoTracking()
-            .Where(pref => pref.Pincode == normalizedPincode)
-            .Join(_context.ProviderServices.AsNoTracking().Where(ps => ps.IsActive && ps.ServiceId == request.ServiceId),
-                pref => pref.UserId,
-                ps => ps.UserId,
-                (pref, ps) => ps.ServiceId)
-            .AnyAsync(cancellationToken);
+        var isAvailable = await _providerAvailabilityService.IsAnyProviderAvailableForServiceAndPincodeAsync(
+            request.ServiceId,
+            normalizedPincode,
+            DateTime.UtcNow.Date,
+            cancellationToken);
 
         if (!isAvailable)
         {
             return ServiceResult.Ok(new BookingResponse
             {
                 Success = false,
-                Message = "This service is not available in the specified pincode"
+                Message = "No provider is currently available for this service in your pincode."
             });
         }
 
@@ -639,6 +882,7 @@ public class BookingService : IBookingService
         string? sortOrder,
         int page,
         int limit,
+        string? search,
         CancellationToken cancellationToken = default)
     {
         try
@@ -665,8 +909,14 @@ public class BookingService : IBookingService
                     }
                     else
                     {
-                        // No matching statuses found, return empty result
-                        return ServiceResult.Ok(new List<BookingRequestDto>());
+                        return ServiceResult.Ok(new PagedBookingRequestsResponse
+                        {
+                            Items = new List<BookingRequestDto>(),
+                            TotalCount = 0,
+                            Page = page,
+                            PageSize = limit,
+                            TotalPages = 0
+                        });
                     }
                 }
             }
@@ -709,6 +959,20 @@ public class BookingService : IBookingService
                 query = query.Where(b => b.CreatedAt < dateToUtc.AddDays(1));
             }
 
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var searchTerm = search.Trim().ToLower();
+                var matchingServiceIds = await _context.Services
+                    .AsNoTracking()
+                    .Where(s => s.ServiceName.ToLower().Contains(searchTerm))
+                    .Select(s => s.Id)
+                    .ToListAsync(cancellationToken);
+                query = query.Where(b =>
+                    (b.CustomerName != null && b.CustomerName.ToLower().Contains(searchTerm)) ||
+                    matchingServiceIds.Contains(b.ServiceId) ||
+                    b.Id.ToString().ToLower().Contains(searchTerm));
+            }
+
             var ordering = (sortBy ?? SortFieldNames.CreatedAt).ToLowerInvariant();
             var ascending = string.Equals(sortOrder, SortOrder.Ascending, StringComparison.OrdinalIgnoreCase);
 
@@ -729,7 +993,9 @@ public class BookingService : IBookingService
             page = Math.Max(1, page);
             limit = Math.Max(1, Math.Min(limit, 100)); // Cap limit at 100 to prevent excessive queries
             var skip = (page - 1) * limit;
-            
+
+            var totalCount = await orderedQuery.CountAsync(cancellationToken);
+
             var bookings = await orderedQuery
                 .Skip(skip)
                 .Take(limit)
@@ -737,7 +1003,14 @@ public class BookingService : IBookingService
 
             if (bookings.Count == 0)
             {
-                return ServiceResult.Ok(new List<BookingRequestDto>());
+                return ServiceResult.Ok(new PagedBookingRequestsResponse
+                {
+                    Items = new List<BookingRequestDto>(),
+                    TotalCount = totalCount,
+                    Page = page,
+                    PageSize = limit,
+                    TotalPages = totalCount > 0 ? (int)Math.Ceiling(totalCount / (double)limit) : 0
+                });
             }
 
             // Batch load all related data to avoid N+1 queries
@@ -757,10 +1030,12 @@ public class BookingService : IBookingService
             Dictionary<int, Service> services;
             if (serviceIds.Count > 0)
             {
-                services = await _context.Services
+                var servicesList = await _context.Services
                     .AsNoTracking()
+                    .Include(s => s.Category)
                     .Where(s => serviceIds.Contains(s.Id))
-                    .ToDictionaryAsync(s => s.Id, cancellationToken);
+                    .ToListAsync(cancellationToken);
+                services = servicesList.ToDictionary(s => s.Id);
             }
             else
             {
@@ -808,13 +1083,18 @@ public class BookingService : IBookingService
                 catch (Exception ex)
                 {
                     // Log the error but continue processing other bookings
-                    // In production, you might want to log this to a logging service
                     System.Diagnostics.Debug.WriteLine($"Error building DTO for booking {booking.Id}: {ex.Message}");
-                    // Continue with next booking
                 }
             }
 
-            return ServiceResult.Ok(result);
+            return ServiceResult.Ok(new PagedBookingRequestsResponse
+            {
+                Items = result,
+                TotalCount = totalCount,
+                Page = page,
+                PageSize = limit,
+                TotalPages = (int)Math.Ceiling(totalCount / (double)limit)
+            });
         }
         catch (Exception ex)
         {
@@ -1401,10 +1681,12 @@ public class BookingService : IBookingService
         }
 
         var statusIds = await GetStatusIdsByCodesAsync(new[] { 
+            BookingStatusCodes.Pending,
             BookingStatusCodes.Assigned, 
             BookingStatusCodes.InProgress, 
             BookingStatusCodes.Completed 
         }, cancellationToken);
+        var pendingStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.Pending);
         var assignedStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.Assigned);
         var inProgressStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.InProgress);
         var completedStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.Completed);
@@ -1453,7 +1735,137 @@ public class BookingService : IBookingService
             response.CompletedBookings.Add(await BuildBookingDtoAsync(booking, cancellationToken));
         }
 
+        // Week boundaries (Monday-Sunday) for KPI comparisons
+        var utcNow = DateTime.UtcNow;
+        var today = utcNow.Date;
+        var daysFromMonday = ((int)today.DayOfWeek - (int)DayOfWeek.Monday + 7) % 7;
+        var startOfCurrentWeek = today.AddDays(-daysFromMonday);
+        var endOfCurrentWeek = startOfCurrentWeek.AddDays(7).AddTicks(-1);
+        var startOfPreviousWeek = startOfCurrentWeek.AddDays(-7);
+        var endOfPreviousWeek = startOfCurrentWeek.AddTicks(-1);
+
+        // Total Job Volume: count of bookings assigned to provider in each week (by CreatedAt)
+        var totalJobVolumeCurrent = await _context.BookingRequests
+            .AsNoTracking()
+            .CountAsync(b => b.ServiceProviderId == providerId.Value &&
+                b.CreatedAt >= startOfCurrentWeek && b.CreatedAt <= endOfCurrentWeek, cancellationToken);
+        var totalJobVolumePrev = await _context.BookingRequests
+            .AsNoTracking()
+            .CountAsync(b => b.ServiceProviderId == providerId.Value &&
+                b.CreatedAt >= startOfPreviousWeek && b.CreatedAt <= endOfPreviousWeek, cancellationToken);
+        response.TotalJobVolume = BuildKpiWithPercentChange(totalJobVolumeCurrent, totalJobVolumePrev);
+
+        // Total Revenue: from InvoiceMaster for provider
+        var totalRevenueCurrent = await _context.InvoiceMasters
+            .AsNoTracking()
+            .Where(i => i.ServiceProviderId == providerId.Value &&
+                (i.InvoiceDate ?? i.CreatedAt) >= startOfCurrentWeek &&
+                (i.InvoiceDate ?? i.CreatedAt) <= endOfCurrentWeek)
+            .SumAsync(i => i.TotalAmount, cancellationToken);
+        var totalRevenuePrev = await _context.InvoiceMasters
+            .AsNoTracking()
+            .Where(i => i.ServiceProviderId == providerId.Value &&
+                (i.InvoiceDate ?? i.CreatedAt) >= startOfPreviousWeek &&
+                (i.InvoiceDate ?? i.CreatedAt) <= endOfPreviousWeek)
+            .SumAsync(i => i.TotalAmount, cancellationToken);
+        response.TotalRevenue = BuildRevenueKpiWithPercentChange(totalRevenueCurrent, totalRevenuePrev);
+
+        // Completed Jobs: count by CompletedAt in each week
+        var completedCurrent = await _context.BookingRequests
+            .AsNoTracking()
+            .CountAsync(b => b.ServiceProviderId == providerId.Value && b.StatusId == completedStatusId &&
+                b.CompletedAt.HasValue && b.CompletedAt.Value >= startOfCurrentWeek && b.CompletedAt.Value <= endOfCurrentWeek, cancellationToken);
+        var completedPrev = await _context.BookingRequests
+            .AsNoTracking()
+            .CountAsync(b => b.ServiceProviderId == providerId.Value && b.StatusId == completedStatusId &&
+                b.CompletedAt.HasValue && b.CompletedAt.Value >= startOfPreviousWeek && b.CompletedAt.Value <= endOfPreviousWeek, cancellationToken);
+        response.CompletedJobs = BuildKpiWithPercentChange(completedCurrent, completedPrev);
+
+        // Pending Jobs: assigned but not started (Assigned status) - "Awaiting Assignment"
+        var pendingCurrent = await _context.BookingRequests
+            .AsNoTracking()
+            .CountAsync(b => b.ServiceProviderId == providerId.Value && b.StatusId == assignedStatusId &&
+                b.CreatedAt >= startOfCurrentWeek && b.CreatedAt <= endOfCurrentWeek, cancellationToken);
+        var pendingPrev = await _context.BookingRequests
+            .AsNoTracking()
+            .CountAsync(b => b.ServiceProviderId == providerId.Value && b.StatusId == assignedStatusId &&
+                b.CreatedAt >= startOfPreviousWeek && b.CreatedAt <= endOfPreviousWeek, cancellationToken);
+        response.PendingJobs = BuildKpiWithPercentChange(pendingCurrent, pendingPrev);
+
+        // Today's Schedule: jobs with PreferredDate = today, ordered by PreferredTime (nulls last)
+        var todaysScheduleBookings = await _context.BookingRequests
+            .AsNoTracking()
+            .Where(b => b.ServiceProviderId == providerId.Value &&
+                b.PreferredDate.HasValue && b.PreferredDate.Value.Date == today &&
+                (b.StatusId == assignedStatusId || b.StatusId == inProgressStatusId || b.StatusId == completedStatusId))
+            .OrderBy(b => b.PreferredTime == null)
+            .ThenBy(b => b.PreferredTime)
+            .Take(10)
+            .ToListAsync(cancellationToken);
+        foreach (var booking in todaysScheduleBookings)
+        {
+            response.TodaysSchedule.Add(await BuildBookingDtoAsync(booking, cancellationToken));
+        }
+
+        // Weekly Revenue: daily breakdown for Mon-Sun of current week
+        var dayNames = new[] { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+        for (var i = 0; i < 7; i++)
+        {
+            var dayStart = startOfCurrentWeek.AddDays(i);
+            var dayEnd = dayStart.AddDays(1).AddTicks(-1);
+            var dayAmount = await _context.InvoiceMasters
+                .AsNoTracking()
+                .Where(inv => inv.ServiceProviderId == providerId.Value &&
+                    (inv.InvoiceDate ?? inv.CreatedAt) >= dayStart &&
+                    (inv.InvoiceDate ?? inv.CreatedAt) <= dayEnd)
+                .SumAsync(inv => inv.TotalAmount, cancellationToken);
+            response.WeeklyRevenue.Add(new WeeklyRevenueDayDto
+            {
+                Date = dayStart,
+                DayName = dayNames[i],
+                Amount = dayAmount
+            });
+        }
+
+        // Your Performance: jobs completed this week, avg rating, % change vs previous week
+        var jobsThisWeek = completedCurrent;
+        var jobsPrevWeek = completedPrev;
+        var completedWithRating = await _context.BookingRequests
+            .AsNoTracking()
+            .Where(b => b.ServiceProviderId == providerId.Value && b.StatusId == completedStatusId &&
+                b.CompletedAt.HasValue && b.CompletedAt.Value >= startOfCurrentWeek && b.CompletedAt.Value <= endOfCurrentWeek &&
+                b.CustomerRating.HasValue)
+            .Select(b => b.CustomerRating!.Value)
+            .ToListAsync(cancellationToken);
+        var avgRating = completedWithRating.Count > 0 ? (decimal)completedWithRating.Average() : 0;
+        var perfPercentChange = jobsPrevWeek > 0
+            ? Math.Round((decimal)(jobsThisWeek - jobsPrevWeek) / jobsPrevWeek * 100, 1)
+            : (jobsThisWeek > 0 ? 100m : 0m);
+        response.YourPerformance = new ServiceProviderPerformanceDto
+        {
+            JobsThisPeriod = jobsThisWeek,
+            JobsPreviousPeriod = jobsPrevWeek,
+            PercentChange = perfPercentChange,
+            AverageRating = Math.Round(avgRating, 1)
+        };
+
         return ServiceResult.Ok(response);
+    }
+
+    private static ServiceProviderKpiDto BuildKpiWithPercentChange(int current, int previous)
+    {
+        var percentChange = previous > 0
+            ? Math.Round((decimal)(current - previous) / previous * 100, 1)
+            : (current > 0 ? 100m : 0m);
+        return new ServiceProviderKpiDto { Current = current, Previous = previous, PercentChange = percentChange };
+    }
+
+    private static ServiceProviderRevenueKpiDto BuildRevenueKpiWithPercentChange(decimal current, decimal previous)
+    {
+        var percentChange = previous > 0
+            ? Math.Round((current - previous) / previous * 100, 1)
+            : (current > 0 ? 100m : 0m);
+        return new ServiceProviderRevenueKpiDto { Current = current, Previous = previous, PercentChange = percentChange };
     }
 
     public async Task<ServiceResult> GetUserPincodePreferencesAsync(Guid? userId, CancellationToken cancellationToken = default)
@@ -2058,6 +2470,333 @@ public class BookingService : IBookingService
         });
     }
 
+    public async Task<ServiceResult> AdminCancelBookingAsync(Guid? adminId, AdminCancelBookingRequest request, CancellationToken cancellationToken = default)
+    {
+        if (!adminId.HasValue)
+        {
+            return ServiceResult.Unauthorized();
+        }
+
+        if (request.BookingId == Guid.Empty || string.IsNullOrWhiteSpace(request.Reason))
+        {
+            return ServiceResult.BadRequest("Booking ID and cancel reason are required.");
+        }
+
+        var booking = await _context.BookingRequests
+            .FirstOrDefaultAsync(b => b.Id == request.BookingId, cancellationToken);
+
+        if (booking == null)
+        {
+            return ServiceResult.Ok(new BookingResponse
+            {
+                Success = false,
+                Message = "Booking not found"
+            });
+        }
+
+        var statusIds = await GetStatusIdsByCodesAsync(new[]
+        {
+            BookingStatusCodes.Cancelled,
+            BookingStatusCodes.Completed
+        }, cancellationToken);
+
+        var cancelledStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.Cancelled);
+        var completedStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.Completed);
+
+        if (booking.StatusId == cancelledStatusId)
+        {
+            return ServiceResult.Ok(new BookingResponse
+            {
+                Success = false,
+                Message = "Booking is already cancelled"
+            });
+        }
+
+        if (booking.StatusId == completedStatusId)
+        {
+            return ServiceResult.Ok(new BookingResponse
+            {
+                Success = false,
+                Message = "Cannot cancel a completed booking"
+            });
+        }
+
+        booking.AdminId = adminId.Value;
+        booking.AdminNotes = string.IsNullOrWhiteSpace(booking.AdminNotes)
+            ? $"Cancelled by admin: {request.Reason.Trim()}"
+            : $"{booking.AdminNotes}\nCancelled by admin: {request.Reason.Trim()}";
+        booking.StatusId = cancelledStatusId;
+        booking.Status = BookingStatusStrings.Cancelled;
+        booking.UpdatedAt = DateTime.UtcNow;
+
+        var currentAssignment = await _context.BookingAssignments
+            .FirstOrDefaultAsync(ba => ba.BookingRequestId == booking.Id && ba.IsCurrent, cancellationToken);
+
+        if (currentAssignment != null)
+        {
+            currentAssignment.IsCurrent = false;
+            currentAssignment.UnassignedAt = DateTime.UtcNow;
+            currentAssignment.UnassignedReason = $"Booking cancelled by admin: {request.Reason.Trim()}";
+            currentAssignment.ReasonType = "cancelled_by_admin";
+        }
+
+        _context.BookingStatusHistories.Add(new BookingStatusHistory
+        {
+            BookingId = booking.Id,
+            StatusId = cancelledStatusId,
+            Status = BookingStatusStrings.Cancelled,
+            ChangedBy = adminId,
+            Notes = request.Reason.Trim(),
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        });
+
+        await _context.SaveChangesAsync(cancellationToken);
+
+        return ServiceResult.Ok(new BookingResponse
+        {
+            Success = true,
+            Booking = await BuildBookingDtoAsync(booking, cancellationToken),
+            Message = "Booking cancelled successfully"
+        });
+    }
+
+    public async Task<ServiceResult> RequestRescheduleAsync(Guid? adminId, AdminRescheduleRequest request, CancellationToken cancellationToken = default)
+    {
+        if (!adminId.HasValue)
+        {
+            return ServiceResult.Unauthorized();
+        }
+
+        if (request.BookingId == Guid.Empty || string.IsNullOrWhiteSpace(request.Reason))
+        {
+            return ServiceResult.BadRequest("Booking ID and reschedule reason are required.");
+        }
+
+        var booking = await _context.BookingRequests
+            .FirstOrDefaultAsync(b => b.Id == request.BookingId, cancellationToken);
+
+        if (booking == null)
+        {
+            return ServiceResult.Ok(new BookingResponse
+            {
+                Success = false,
+                Message = "Booking not found"
+            });
+        }
+
+        var statusIds = await GetStatusIdsByCodesAsync(new[]
+        {
+            BookingStatusCodes.Completed,
+            BookingStatusCodes.Cancelled,
+            BookingStatusCodes.RescheduleRequested
+        }, cancellationToken);
+
+        var completedStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.Completed);
+        var cancelledStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.Cancelled);
+        var rescheduleRequestedStatusId = statusIds.GetValueOrDefault(BookingStatusCodes.RescheduleRequested);
+
+        if (booking.StatusId == completedStatusId)
+        {
+            return ServiceResult.BadRequest("Cannot request reschedule for a completed booking.");
+        }
+
+        if (booking.StatusId == cancelledStatusId)
+        {
+            return ServiceResult.BadRequest("Cannot request reschedule for a cancelled booking.");
+        }
+
+        booking.AdminId = adminId.Value;
+        booking.StatusId = rescheduleRequestedStatusId;
+        booking.Status = BookingStatusStrings.RescheduleRequested;
+        booking.UpdatedAt = DateTime.UtcNow;
+
+        if (request.SuggestedDate.HasValue)
+        {
+            var suggestedDate = request.SuggestedDate.Value;
+            booking.PreferredDate = suggestedDate.Kind == DateTimeKind.Local
+                ? suggestedDate.ToUniversalTime()
+                : DateTime.SpecifyKind(suggestedDate, DateTimeKind.Utc);
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.SuggestedTimeSlot))
+        {
+            booking.TimeSlot = request.SuggestedTimeSlot.Trim();
+        }
+
+        var noteParts = new List<string> { $"Reschedule requested by admin: {request.Reason.Trim()}" };
+        if (!string.IsNullOrWhiteSpace(request.AdminNotes))
+        {
+            noteParts.Add($"Admin notes: {request.AdminNotes.Trim()}");
+        }
+        if (request.SuggestedDate.HasValue)
+        {
+            noteParts.Add($"Suggested date: {request.SuggestedDate.Value:yyyy-MM-dd}");
+        }
+        if (!string.IsNullOrWhiteSpace(request.SuggestedTimeSlot))
+        {
+            noteParts.Add($"Suggested slot: {request.SuggestedTimeSlot.Trim()}");
+        }
+
+        var consolidatedNotes = string.Join(" | ", noteParts);
+        booking.AdminNotes = string.IsNullOrWhiteSpace(booking.AdminNotes)
+            ? consolidatedNotes
+            : $"{booking.AdminNotes}\n{consolidatedNotes}";
+
+        _context.BookingStatusHistories.Add(new BookingStatusHistory
+        {
+            BookingId = booking.Id,
+            StatusId = rescheduleRequestedStatusId,
+            Status = BookingStatusStrings.RescheduleRequested,
+            ChangedBy = adminId,
+            Notes = consolidatedNotes,
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        });
+
+        await _context.SaveChangesAsync(cancellationToken);
+
+        return ServiceResult.Ok(new BookingResponse
+        {
+            Success = true,
+            Booking = await BuildBookingDtoAsync(booking, cancellationToken),
+            Message = "Reschedule request sent to customer"
+        });
+    }
+
+    public async Task<ServiceResult> GetRescheduleDetailsAsync(Guid bookingId, CancellationToken cancellationToken = default)
+    {
+        if (bookingId == Guid.Empty)
+        {
+            return ServiceResult.BadRequest("Booking ID is required.");
+        }
+
+        var booking = await _context.BookingRequests
+            .AsNoTracking()
+            .FirstOrDefaultAsync(b => b.Id == bookingId, cancellationToken);
+
+        if (booking == null)
+        {
+            return ServiceResult.NotFound(new MessageResponse { Message = "Booking not found." });
+        }
+
+        var rescheduleRequestedStatusId = await GetStatusIdByCodeAsync(BookingStatusCodes.RescheduleRequested, cancellationToken);
+        var latestRescheduleHistory = await _context.BookingStatusHistories
+            .AsNoTracking()
+            .Where(h => h.BookingId == bookingId && h.StatusId == rescheduleRequestedStatusId)
+            .OrderByDescending(h => h.CreatedAt)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        var startDate = DateTime.UtcNow.Date.AddDays(1);
+        var availableDays = new List<RescheduleDayAvailability>();
+
+        for (var i = 0; i < 7; i++)
+        {
+            var date = startDate.AddDays(i);
+            var slotsResult = await GetAvailableTimeSlotsAsync(date, cancellationToken);
+            var slotsPayload = slotsResult.Payload as TimeSlotsResponse;
+
+            availableDays.Add(new RescheduleDayAvailability
+            {
+                Date = date,
+                TimeSlots = slotsPayload?.TimeSlots ?? new List<TimeSlotItem>()
+            });
+        }
+
+        var response = new RescheduleDetailsResponse
+        {
+            BookingId = booking.Id,
+            Status = booking.Status,
+            AdminReason = latestRescheduleHistory?.Notes,
+            AdminNotes = booking.AdminNotes,
+            CurrentPreferredDate = booking.PreferredDate,
+            CurrentTimeSlot = booking.TimeSlot,
+            Pincode = booking.Pincode,
+            AvailableDays = availableDays
+        };
+
+        return ServiceResult.Ok(response);
+    }
+
+    public async Task<ServiceResult> RespondToRescheduleAsync(Guid? customerId, CustomerRescheduleResponse request, CancellationToken cancellationToken = default)
+    {
+        if (!customerId.HasValue)
+        {
+            return ServiceResult.Unauthorized();
+        }
+
+        if (request.BookingId == Guid.Empty)
+        {
+            return ServiceResult.BadRequest("Booking ID is required.");
+        }
+
+        if (request.CancelBooking)
+        {
+            return await CancelBookingAsync(customerId, request.BookingId, cancellationToken);
+        }
+
+        if (!request.PreferredDate.HasValue)
+        {
+            return ServiceResult.BadRequest("Preferred date is required.");
+        }
+
+        var booking = await _context.BookingRequests
+            .FirstOrDefaultAsync(b => b.Id == request.BookingId, cancellationToken);
+
+        if (booking == null)
+        {
+            return ServiceResult.Ok(new BookingResponse
+            {
+                Success = false,
+                Message = "Booking not found"
+            });
+        }
+
+        if (booking.CustomerId != customerId.Value)
+        {
+            return ServiceResult.Forbidden("You can only update your own bookings.");
+        }
+
+        var pendingStatusId = await GetStatusIdByCodeAsync(BookingStatusCodes.Pending, cancellationToken);
+        var acceptedDate = request.PreferredDate.Value;
+
+        booking.StatusId = pendingStatusId;
+        booking.Status = BookingStatusStrings.Pending;
+        booking.PreferredDate = acceptedDate.Kind == DateTimeKind.Local
+            ? acceptedDate.ToUniversalTime()
+            : DateTime.SpecifyKind(acceptedDate, DateTimeKind.Utc);
+        booking.TimeSlot = string.IsNullOrWhiteSpace(request.TimeSlot)
+            ? booking.TimeSlot
+            : request.TimeSlot.Trim();
+
+        if (request.WorkingHours.HasValue)
+        {
+            booking.WorkingHours = request.WorkingHours.Value;
+        }
+
+        booking.UpdatedAt = DateTime.UtcNow;
+
+        _context.BookingStatusHistories.Add(new BookingStatusHistory
+        {
+            BookingId = booking.Id,
+            StatusId = pendingStatusId,
+            Status = BookingStatusStrings.Pending,
+            ChangedBy = customerId,
+            Notes = "Customer submitted new preferred date/time for reschedule.",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        });
+
+        await _context.SaveChangesAsync(cancellationToken);
+
+        return ServiceResult.Ok(new BookingResponse
+        {
+            Success = true,
+            Booking = await BuildBookingDtoAsync(booking, cancellationToken),
+            Message = "Reschedule response submitted successfully"
+        });
+    }
+
     private async Task<ServiceAvailabilityResponse> BuildServiceAvailabilityResponseAsync(string pincode, CancellationToken cancellationToken)
     {
         var response = new ServiceAvailabilityResponse
@@ -2255,7 +2994,8 @@ public class BookingService : IBookingService
                     Id = service.Id,
                     ServiceName = service.ServiceName,
                     Description = service.Description,
-                    CategoryId = service.CategoryId ?? 0
+                    CategoryId = service.CategoryId ?? 0,
+                    CategoryName = service.Category?.CategoryName
                 },
             Customer = MapUser(booking.CustomerId),
             ServiceProvider = booking.ServiceProviderId.HasValue
@@ -2283,6 +3023,7 @@ public class BookingService : IBookingService
 
         var service = await _context.Services
             .AsNoTracking()
+            .Include(s => s.Category)
             .FirstOrDefaultAsync(s => s.Id == booking.ServiceId, cancellationToken);
 
         var userIds = new List<Guid> { booking.CustomerId };
@@ -2375,7 +3116,8 @@ public class BookingService : IBookingService
                     Id = service.Id,
                     ServiceName = service.ServiceName,
                     Description = service.Description,
-                    CategoryId = service.CategoryId ?? 0
+                    CategoryId = service.CategoryId ?? 0,
+                    CategoryName = service.Category?.CategoryName
                 },
             Customer = MapUser(booking.CustomerId),
             ServiceProvider = booking.ServiceProviderId.HasValue
@@ -2476,7 +3218,8 @@ public class BookingService : IBookingService
                     Id = service.Id,
                     ServiceName = service.ServiceName,
                     Description = service.Description,
-                    CategoryId = service.CategoryId ?? 0
+                    CategoryId = service.CategoryId ?? 0,
+                    CategoryName = service.Category?.CategoryName
                 },
             Customer = MapUser(booking.CustomerId),
             ServiceProvider = booking.ServiceProviderId.HasValue
@@ -2543,6 +3286,14 @@ public class BookingService : IBookingService
             //        select ps.UserId
             //    ).Distinct().ToListAsync(cancellationToken);
             //}
+
+            // For same-day assignments, only checked-in providers should be considered available.
+            if (checkDate == DateTime.UtcNow.Date)
+            {
+                var checkedInProviderIds = await _providerAvailabilityService
+                    .GetActiveProvidersByPincodeAsync(normalizedPincode, checkDate, cancellationToken);
+                providerIds = providerIds.Intersect(checkedInProviderIds).ToList();
+            }
 
             // Filter out providers on leave
             var providersOnLeave = await _context.ServiceProviderLeaveDays
