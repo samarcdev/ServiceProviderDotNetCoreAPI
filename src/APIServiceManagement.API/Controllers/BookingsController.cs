@@ -216,6 +216,42 @@ public class BookingsController : ControllerBase
         return result.ToActionResult();
     }
 
+    [AuthorizeAdmin]
+    [HttpPost("{bookingId:guid}/admin-cancel")]
+    public async Task<IActionResult> AdminCancelBooking(Guid bookingId, [FromBody] AdminCancelBookingRequest request, CancellationToken cancellationToken)
+    {
+        // Ensure route ID and body ID are consistent
+        request.BookingId = bookingId;
+        var result = await _bookingService.AdminCancelBookingAsync(GetUserId(), request, cancellationToken);
+        return result.ToActionResult();
+    }
+
+    [AuthorizeAdmin]
+    [HttpPost("{bookingId:guid}/request-reschedule")]
+    public async Task<IActionResult> RequestReschedule(Guid bookingId, [FromBody] AdminRescheduleRequest request, CancellationToken cancellationToken)
+    {
+        request.BookingId = bookingId;
+        var result = await _bookingService.RequestRescheduleAsync(GetUserId(), request, cancellationToken);
+        return result.ToActionResult();
+    }
+
+    [Authorize]
+    [HttpGet("{bookingId:guid}/reschedule-details")]
+    public async Task<IActionResult> GetRescheduleDetails(Guid bookingId, CancellationToken cancellationToken)
+    {
+        var result = await _bookingService.GetRescheduleDetailsAsync(bookingId, cancellationToken);
+        return result.ToActionResult();
+    }
+
+    [AuthorizeCustomer]
+    [HttpPost("{bookingId:guid}/respond-reschedule")]
+    public async Task<IActionResult> RespondToReschedule(Guid bookingId, [FromBody] CustomerRescheduleResponse request, CancellationToken cancellationToken)
+    {
+        request.BookingId = bookingId;
+        var result = await _bookingService.RespondToRescheduleAsync(GetUserId(), request, cancellationToken);
+        return result.ToActionResult();
+    }
+
     private Guid? GetUserId()
     {
         var userIdValue = User.FindFirstValue(ClaimTypes.NameIdentifier);

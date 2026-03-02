@@ -540,16 +540,18 @@ public class BookingService : IBookingService
             });
         }
 
-        // Validate discount if provided
-        if (request.DiscountId.HasValue)
+        // Resolve discount from code only (server-side source of truth)
+        DiscountMaster? discount = null;
+        if (!string.IsNullOrWhiteSpace(request.DiscountCode))
         {
-            var discount = await _context.DiscountMasters
+            var normalizedDiscountCode = request.DiscountCode.Trim();
+            discount = await _context.DiscountMasters
                 .AsNoTracking()
-                .FirstOrDefaultAsync(d => 
-                    d.DiscountId == request.DiscountId.Value 
-                    && d.IsActive
+                .FirstOrDefaultAsync(d =>
+                    d.IsActive
                     && d.ValidFrom <= DateTime.UtcNow
-                    && d.ValidTo >= DateTime.UtcNow,
+                    && d.ValidTo >= DateTime.UtcNow
+                    && d.DiscountName == normalizedDiscountCode,
                     cancellationToken);
 
             if (discount == null)
@@ -560,9 +562,45 @@ public class BookingService : IBookingService
                     Message = "Invalid or expired discount code."
                 });
             }
+        }
 
-            // Validate minimum order value if calculated price is provided
-            if (request.CalculatedPrice.HasValue && request.CalculatedPrice.Value < discount.MinOrderValue)
+        // Always compute pricing server-side
+        var basePrice = await _context.ServicePrices
+            .AsNoTracking()
+            .Where(price => price.IsActive && price.ServiceId == request.ServiceId)
+            .OrderByDescending(price => price.EffectiveFrom)
+            .Select(price => (decimal?)price.Charges)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        var basePriceValue = basePrice ?? 0m;
+
+        // Get location price adjustment
+        var locationPriceAdjustment = await _context.LocationPriceAdjustments
+            .AsNoTracking()
+            .FirstOrDefaultAsync(lpa => lpa.IsActive && lpa.CityPincodeId == pincodeEntry.Id, cancellationToken);
+
+        var calculatedPrice = basePriceValue;
+        var locationAdjustmentAmount = 0m;
+
+        if (locationPriceAdjustment != null)
+        {
+            if (locationPriceAdjustment.PriceMultiplier.HasValue)
+            {
+                calculatedPrice = basePriceValue * locationPriceAdjustment.PriceMultiplier.Value;
+                locationAdjustmentAmount = calculatedPrice - basePriceValue;
+            }
+            else if (locationPriceAdjustment.FixedAdjustment.HasValue)
+            {
+                locationAdjustmentAmount = locationPriceAdjustment.FixedAdjustment.Value;
+                calculatedPrice = basePriceValue + locationAdjustmentAmount;
+            }
+        }
+
+        // Validate minimum order value and apply discount
+        var discountAmount = 0m;
+        if (discount != null)
+        {
+            if (calculatedPrice < discount.MinOrderValue)
             {
                 return ServiceResult.BadRequest(new BookingResponse
                 {
@@ -570,179 +608,85 @@ public class BookingService : IBookingService
                     Message = $"Discount requires a minimum order value of {discount.MinOrderValue}."
                 });
             }
-        }
 
-        // Use prices from request (calculated in summary), or calculate if not provided
-        decimal? basePriceValue = request.BasePrice;
-        decimal? locationAdjustmentAmount = request.LocationAdjustmentAmount;
-        decimal? calculatedPrice = request.CalculatedPrice;
-        decimal? priceAfterDiscount = request.PriceAfterDiscount;
-        decimal? cgstAmount = request.CgstAmount;
-        decimal? sgstAmount = request.SgstAmount;
-        decimal? igstAmount = request.IgstAmount;
-        decimal? totalTaxAmount = request.TotalTaxAmount;
-        decimal? serviceChargeAmount = request.ServiceChargeAmount;
-        decimal? platformChargeAmount = request.PlatformChargeAmount;
-        decimal? finalPrice = request.FinalPrice;
-
-        // If prices are not provided in request, calculate them (backward compatibility)
-        if (!basePriceValue.HasValue || !calculatedPrice.HasValue)
-        {
-            var basePrice = await _context.ServicePrices
-                .AsNoTracking()
-                .Where(price => price.IsActive && price.ServiceId == request.ServiceId)
-                .OrderByDescending(price => price.EffectiveFrom)
-                .Select(price => (decimal?)price.Charges)
-                .FirstOrDefaultAsync(cancellationToken);
-
-            basePriceValue = basePrice.HasValue ? basePrice.Value : 0m;
-            
-            // Get location price adjustment
-            var locationPriceAdjustment = await _context.LocationPriceAdjustments
-                .AsNoTracking()
-                .FirstOrDefaultAsync(lpa => lpa.IsActive && lpa.CityPincodeId == pincodeEntry.Id, cancellationToken);
-
-            calculatedPrice = basePriceValue.Value;
-            locationAdjustmentAmount = 0m;
-            
-            if (locationPriceAdjustment != null)
+            if (discount.DiscountValue.HasValue)
             {
-                if (locationPriceAdjustment.PriceMultiplier.HasValue)
+                if (discount.DiscountType?.ToLowerInvariant() == "percentage")
                 {
-                    calculatedPrice = basePriceValue.Value * locationPriceAdjustment.PriceMultiplier.Value;
-                    locationAdjustmentAmount = calculatedPrice.Value - basePriceValue.Value;
-                }
-                else if (locationPriceAdjustment.FixedAdjustment.HasValue)
-                {
-                    locationAdjustmentAmount = locationPriceAdjustment.FixedAdjustment.Value;
-                    calculatedPrice = basePriceValue.Value + locationAdjustmentAmount.Value;
-                }
-            }
-
-            // Apply discount if provided
-            if (request.DiscountId.HasValue && calculatedPrice.HasValue)
-            {
-                var discount = await _context.DiscountMasters
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(d => d.DiscountId == request.DiscountId.Value, cancellationToken);
-
-                if (discount != null && discount.DiscountValue.HasValue)
-                {
-                    decimal discountAmount = 0m;
-                    if (discount.DiscountType?.ToLowerInvariant() == "percentage")
-                    {
-                        discountAmount = calculatedPrice.Value * (discount.DiscountValue.Value / 100m);
-                    }
-                    else
-                    {
-                        discountAmount = discount.DiscountValue.Value;
-                    }
-                    
-                    finalPrice = calculatedPrice.Value - discountAmount;
-                    if (finalPrice < 0) finalPrice = 0;
+                    discountAmount = calculatedPrice * (discount.DiscountValue.Value / 100m);
                 }
                 else
                 {
-                    finalPrice = calculatedPrice;
+                    discountAmount = discount.DiscountValue.Value;
                 }
-            }
-            else
-            {
-                priceAfterDiscount = calculatedPrice;
-                finalPrice = calculatedPrice;
             }
         }
 
-        // Calculate taxes and service charges if not provided in request
-        if (!cgstAmount.HasValue || !serviceChargeAmount.HasValue || !finalPrice.HasValue)
+        var priceAfterDiscount = calculatedPrice - discountAmount;
+        if (priceAfterDiscount < 0m)
         {
-            // Get company configuration for customer state comparison
-            var companyConfig = await _context.CompanyConfigurations
-                .AsNoTracking()
-                .Include(cc => cc.CompanyState)
-                .FirstOrDefaultAsync(cc => cc.IsActive, cancellationToken);
-            
-            // Get customer state from pincode
-            var customerStateId = pincodeEntry.City?.StateId;
-            var companyStateId = companyConfig?.CompanyStateId;
-            bool isSameState = customerStateId.HasValue && companyStateId.HasValue && customerStateId.Value == companyStateId.Value;
+            priceAfterDiscount = 0m;
+        }
 
-            // Get all active tax rates from tax_master
-            var cgstTax = await _context.TaxMasters
-                .AsNoTracking()
-                .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "CGST", cancellationToken);
-            var sgstTax = await _context.TaxMasters
-                .AsNoTracking()
-                .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "SGST", cancellationToken);
-            var igstTax = await _context.TaxMasters
-                .AsNoTracking()
-                .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "IGST", cancellationToken);
-            var serviceChargeTax = await _context.TaxMasters
-                .AsNoTracking()
-                .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "SERVICE CHARGE", cancellationToken);
-            var platformChargeTax = await _context.TaxMasters
-                .AsNoTracking()
-                .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "PLATFORM CHARGE", cancellationToken);
+        // Get company configuration for customer state comparison
+        var companyConfig = await _context.CompanyConfigurations
+            .AsNoTracking()
+            .Include(cc => cc.CompanyState)
+            .FirstOrDefaultAsync(cc => cc.IsActive, cancellationToken);
 
-            // Calculate taxes based on price after discount
-            decimal calculatedCgstAmount = 0m;
-            decimal calculatedSgstAmount = 0m;
-            decimal calculatedIgstAmount = 0m;
+        // Get customer state from pincode
+        var customerStateId = pincodeEntry.City?.StateId;
+        var companyStateId = companyConfig?.CompanyStateId;
+        var isSameState = customerStateId.HasValue && companyStateId.HasValue && customerStateId.Value == companyStateId.Value;
 
-            if (isSameState)
+        // Get active tax rates from tax_master
+        var cgstTax = await _context.TaxMasters
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "CGST", cancellationToken);
+        var sgstTax = await _context.TaxMasters
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "SGST", cancellationToken);
+        var igstTax = await _context.TaxMasters
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "IGST", cancellationToken);
+        var serviceChargeTax = await _context.TaxMasters
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "SERVICE CHARGE", cancellationToken);
+        var platformChargeTax = await _context.TaxMasters
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.IsActive && t.TaxName.ToUpper() == "PLATFORM CHARGE", cancellationToken);
+
+        decimal cgstAmount = 0m;
+        decimal sgstAmount = 0m;
+        decimal igstAmount = 0m;
+
+        if (isSameState)
+        {
+            if (cgstTax != null)
             {
-                // Same state: CGST + SGST (9% + 9% = 18%)
-                if (cgstTax != null && priceAfterDiscount.HasValue)
-                {
-                    calculatedCgstAmount = priceAfterDiscount.Value * (cgstTax.TaxPercentage / 100m);
-                }
-                if (sgstTax != null && priceAfterDiscount.HasValue)
-                {
-                    calculatedSgstAmount = priceAfterDiscount.Value * (sgstTax.TaxPercentage / 100m);
-                }
+                cgstAmount = priceAfterDiscount * (cgstTax.TaxPercentage / 100m);
             }
-            else
+            if (sgstTax != null)
             {
-                // Different state: IGST (18%)
-                if (igstTax != null && priceAfterDiscount.HasValue)
-                {
-                    calculatedIgstAmount = priceAfterDiscount.Value * (igstTax.TaxPercentage / 100m);
-                }
-            }
-
-            cgstAmount = calculatedCgstAmount;
-            sgstAmount = calculatedSgstAmount;
-            igstAmount = calculatedIgstAmount;
-            totalTaxAmount = calculatedCgstAmount + calculatedSgstAmount + calculatedIgstAmount;
-
-            // Calculate service charge from tax_master (only if active)
-            decimal calculatedServiceChargeAmount = 0m;
-            if (serviceChargeTax != null && priceAfterDiscount.HasValue)
-            {
-                calculatedServiceChargeAmount = priceAfterDiscount.Value * (serviceChargeTax.TaxPercentage / 100m);
-            }
-            if (!serviceChargeAmount.HasValue)
-            {
-                serviceChargeAmount = calculatedServiceChargeAmount;
-            }
-
-            // Calculate platform charge from tax_master (only if active)
-            decimal calculatedPlatformChargeAmount = 0m;
-            if (platformChargeTax != null && priceAfterDiscount.HasValue)
-            {
-                calculatedPlatformChargeAmount = priceAfterDiscount.Value * (platformChargeTax.TaxPercentage / 100m);
-            }
-            if (!platformChargeAmount.HasValue)
-            {
-                platformChargeAmount = calculatedPlatformChargeAmount;
-            }
-
-            // Recalculate final price: price after discount + taxes + service charge + platform charge
-            if (priceAfterDiscount.HasValue)
-            {
-                finalPrice = priceAfterDiscount.Value + totalTaxAmount.Value + serviceChargeAmount.Value + platformChargeAmount.Value;
+                sgstAmount = priceAfterDiscount * (sgstTax.TaxPercentage / 100m);
             }
         }
+        else
+        {
+            if (igstTax != null)
+            {
+                igstAmount = priceAfterDiscount * (igstTax.TaxPercentage / 100m);
+            }
+        }
+
+        var totalTaxAmount = cgstAmount + sgstAmount + igstAmount;
+        var serviceChargeAmount = serviceChargeTax != null
+            ? priceAfterDiscount * (serviceChargeTax.TaxPercentage / 100m)
+            : 0m;
+        var platformChargeAmount = platformChargeTax != null
+            ? priceAfterDiscount * (platformChargeTax.TaxPercentage / 100m)
+            : 0m;
+        var finalPrice = priceAfterDiscount + totalTaxAmount + serviceChargeAmount + platformChargeAmount;
 
         // Build address from separate fields
         var addressParts = new List<string>();
@@ -842,8 +786,8 @@ public class BookingService : IBookingService
             BasePrice = basePriceValue,
             LocationAdjustmentAmount = locationAdjustmentAmount,
             EstimatedPrice = calculatedPrice,
-            DiscountId = request.DiscountId,
-            DiscountAmount = request.DiscountAmount,
+            DiscountId = discount?.DiscountId,
+            DiscountAmount = discountAmount > 0m ? discountAmount : null,
             CgstAmount = cgstAmount,
             SgstAmount = sgstAmount,
             IgstAmount = igstAmount,

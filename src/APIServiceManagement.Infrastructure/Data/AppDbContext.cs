@@ -283,11 +283,6 @@ public class AppDbContext : DbContext
         {
             entity.ToTable("provider_availability");
 
-            entity.Property(e => e.Pincode)
-                .HasColumnName("pincode")
-                .HasMaxLength(10)
-                .IsRequired();
-
             entity.Property(e => e.BusinessDate)
                 .HasColumnName("business_date")
                 .HasColumnType("date");
@@ -300,10 +295,8 @@ public class AppDbContext : DbContext
                 .HasColumnName("check_out_time_utc")
                 .HasColumnType("timestamp with time zone");
 
-            entity.HasIndex(e => new { e.Pincode, e.BusinessDate, e.IsActive })
-                .HasDatabaseName("idx_provider_availability_pincode_date_active");
-
             entity.HasIndex(e => new { e.ServiceProviderId, e.BusinessDate })
+                .IsUnique()
                 .HasDatabaseName("idx_provider_availability_provider_date");
 
             entity.HasOne(e => e.ServiceProvider)
