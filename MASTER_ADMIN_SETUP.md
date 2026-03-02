@@ -160,7 +160,7 @@ The frontend has been updated to:
 
 ### API Access Issues
 - Ensure the API server is running
-- Check that `NEXT_PUBLIC_API_BASE_URL` is set in the frontend `.env.local`
+- Check that `API_BASE_URL ` is set in the frontend `.env.local`
 - Verify JWT token is being sent in Authorization header
 
 ### Permission Issues

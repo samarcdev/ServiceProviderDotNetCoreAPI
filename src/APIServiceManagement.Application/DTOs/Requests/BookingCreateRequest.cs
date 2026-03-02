@@ -49,43 +49,4 @@ public class BookingCreateRequest
     
     [StringLength(50, ErrorMessage = "Discount code cannot exceed 50 characters")]
     public string? DiscountCode { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Base price must be non-negative")]
-    public decimal? BasePrice { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Location adjustment amount must be non-negative")]
-    public decimal? LocationAdjustmentAmount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Calculated price must be non-negative")]
-    public decimal? CalculatedPrice { get; set; }
-    
-    [Range(1, int.MaxValue, ErrorMessage = "Discount ID must be greater than 0")]
-    public int? DiscountId { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Discount amount must be non-negative")]
-    public decimal? DiscountAmount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Price after discount must be non-negative")]
-    public decimal? PriceAfterDiscount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "CGST amount must be non-negative")]
-    public decimal? CgstAmount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "SGST amount must be non-negative")]
-    public decimal? SgstAmount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "IGST amount must be non-negative")]
-    public decimal? IgstAmount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Total tax amount must be non-negative")]
-    public decimal? TotalTaxAmount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Service charge amount must be non-negative")]
-    public decimal? ServiceChargeAmount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Platform charge amount must be non-negative")]
-    public decimal? PlatformChargeAmount { get; set; }
-    
-    [Range(0, double.MaxValue, ErrorMessage = "Final price must be non-negative")]
-    public decimal? FinalPrice { get; set; }
 }

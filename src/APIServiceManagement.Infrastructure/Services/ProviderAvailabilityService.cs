@@ -29,6 +29,15 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
             return ServiceResult.Unauthorized();
         }
 
+        if (request?.IsConfirmed != true || string.IsNullOrWhiteSpace(request.ConfirmationMessage))
+        {
+            return ServiceResult.BadRequest(new ProviderAvailabilityStatusResponse
+            {
+                Success = false,
+                Message = "Check-in confirmation is required before proceeding."
+            });
+        }
+
         var today = DateTime.UtcNow.Date;
 
         var provider = await _context.Users
@@ -45,24 +54,18 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
             return ServiceResult.Forbidden("Only active and verified service providers can check in.");
         }
 
-        var providerPincode = await _context.ServiceProviderPincodePreferences
+        var hasServiceAreaPreference = await _context.ServiceProviderPincodePreferences
             .AsNoTracking()
-            .Where(pref => pref.UserId == providerId.Value)
-            .OrderByDescending(pref => pref.IsPrimary)
-            .ThenBy(pref => pref.CreatedAt)
-            .Select(pref => pref.Pincode)
-            .FirstOrDefaultAsync(cancellationToken);
+            .AnyAsync(pref => pref.UserId == providerId.Value, cancellationToken);
 
-        if (string.IsNullOrWhiteSpace(providerPincode))
+        if (!hasServiceAreaPreference)
         {
             return ServiceResult.BadRequest(new ProviderAvailabilityStatusResponse
             {
                 Success = false,
-                Message = "No registered pincode found for this provider. Please configure pincode preferences first."
+                Message = "No registered service area found for this provider. Please configure pincode preferences first."
             });
         }
-
-        var normalizedPincode = providerPincode.Trim();
 
         var isOnLeave = await _context.ServiceProviderLeaveDays
             .AsNoTracking()
@@ -77,25 +80,22 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
             });
         }
 
-        var activeSession = await _context.ProviderAvailabilities
+        var todaySession = await _context.ProviderAvailabilities
             .FirstOrDefaultAsync(pa =>
                 pa.ServiceProviderId == providerId.Value &&
-                pa.BusinessDate.Date == today &&
-                pa.IsActive &&
-                pa.CheckOutTimeUtc == null,
+                pa.BusinessDate.Date == today,
                 cancellationToken);
 
-        if (activeSession != null)
+        if (todaySession != null)
         {
             return ServiceResult.BadRequest(new ProviderAvailabilityStatusResponse
             {
                 Success = false,
-                Message = "You are already checked in for today.",
-                IsCheckedIn = true,
-                Pincode = activeSession.Pincode,
-                BusinessDate = activeSession.BusinessDate,
-                CheckInTimeUtc = activeSession.CheckInTimeUtc,
-                CheckOutTimeUtc = activeSession.CheckOutTimeUtc
+                Message = "Check-in already recorded for today. Only one check-in is allowed per day.",
+                IsCheckedIn = todaySession.IsActive && todaySession.CheckOutTimeUtc == null,
+                BusinessDate = todaySession.BusinessDate,
+                CheckInTimeUtc = todaySession.CheckInTimeUtc,
+                CheckOutTimeUtc = todaySession.CheckOutTimeUtc
             });
         }
 
@@ -103,7 +103,6 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
         var availability = new ProviderAvailability
         {
             ServiceProviderId = providerId.Value,
-            Pincode = normalizedPincode,
             BusinessDate = today,
             CheckInTimeUtc = checkInTimeUtc,
             CheckInLatitude = request.Latitude,
@@ -119,7 +118,6 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
             Success = true,
             Message = "Checked in successfully.",
             IsCheckedIn = true,
-            Pincode = availability.Pincode,
             BusinessDate = availability.BusinessDate,
             CheckInTimeUtc = availability.CheckInTimeUtc,
             CheckOutTimeUtc = availability.CheckOutTimeUtc
@@ -133,16 +131,23 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
             return ServiceResult.Unauthorized();
         }
 
+        if (request?.IsConfirmed != true || string.IsNullOrWhiteSpace(request.ConfirmationMessage))
+        {
+            return ServiceResult.BadRequest(new ProviderAvailabilityStatusResponse
+            {
+                Success = false,
+                Message = "Check-out confirmation is required before proceeding."
+            });
+        }
+
         var today = DateTime.UtcNow.Date;
-        var activeSession = await _context.ProviderAvailabilities
+        var todaySession = await _context.ProviderAvailabilities
             .FirstOrDefaultAsync(pa =>
                 pa.ServiceProviderId == providerId.Value &&
-                pa.BusinessDate.Date == today &&
-                pa.IsActive &&
-                pa.CheckOutTimeUtc == null,
+                pa.BusinessDate.Date == today,
                 cancellationToken);
 
-        if (activeSession == null)
+        if (todaySession == null)
         {
             return ServiceResult.BadRequest(new ProviderAvailabilityStatusResponse
             {
@@ -152,11 +157,37 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
             });
         }
 
-        activeSession.CheckOutTimeUtc = DateTime.UtcNow;
-        activeSession.CheckOutLatitude = request.Latitude;
-        activeSession.CheckOutLongitude = request.Longitude;
-        activeSession.IsActive = false;
-        activeSession.UpdatedAt = DateTime.UtcNow;
+        if (todaySession.CheckOutTimeUtc.HasValue)
+        {
+            return ServiceResult.BadRequest(new ProviderAvailabilityStatusResponse
+            {
+                Success = false,
+                Message = "Check-out already recorded for today. Only one check-out is allowed per day.",
+                IsCheckedIn = false,
+                BusinessDate = todaySession.BusinessDate,
+                CheckInTimeUtc = todaySession.CheckInTimeUtc,
+                CheckOutTimeUtc = todaySession.CheckOutTimeUtc
+            });
+        }
+
+        if (!todaySession.IsActive)
+        {
+            return ServiceResult.BadRequest(new ProviderAvailabilityStatusResponse
+            {
+                Success = false,
+                Message = "No active check-in session found for today.",
+                IsCheckedIn = false,
+                BusinessDate = todaySession.BusinessDate,
+                CheckInTimeUtc = todaySession.CheckInTimeUtc,
+                CheckOutTimeUtc = todaySession.CheckOutTimeUtc
+            });
+        }
+
+        todaySession.CheckOutTimeUtc = DateTime.UtcNow;
+        todaySession.CheckOutLatitude = request.Latitude;
+        todaySession.CheckOutLongitude = request.Longitude;
+        todaySession.IsActive = false;
+        todaySession.UpdatedAt = DateTime.UtcNow;
 
         await _context.SaveChangesAsync(cancellationToken);
 
@@ -165,10 +196,9 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
             Success = true,
             Message = "Checked out successfully.",
             IsCheckedIn = false,
-            Pincode = activeSession.Pincode,
-            BusinessDate = activeSession.BusinessDate,
-            CheckInTimeUtc = activeSession.CheckInTimeUtc,
-            CheckOutTimeUtc = activeSession.CheckOutTimeUtc
+            BusinessDate = todaySession.BusinessDate,
+            CheckInTimeUtc = todaySession.CheckInTimeUtc,
+            CheckOutTimeUtc = todaySession.CheckOutTimeUtc
         });
     }
 
@@ -201,7 +231,6 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
         {
             Success = true,
             IsCheckedIn = latestSession.IsActive && latestSession.CheckOutTimeUtc == null,
-            Pincode = latestSession.Pincode,
             BusinessDate = latestSession.BusinessDate,
             CheckInTimeUtc = latestSession.CheckInTimeUtc,
             CheckOutTimeUtc = latestSession.CheckOutTimeUtc
@@ -230,7 +259,6 @@ public class ProviderAvailabilityService : IProviderAvailabilityService
             .Where(pa =>
                 pincodeProviders.Contains(pa.ServiceProviderId) &&
                 pa.BusinessDate.Date == businessDate &&
-                pa.Pincode == normalizedPincode &&
                 pa.IsActive &&
                 pa.CheckOutTimeUtc == null)
             .Select(pa => pa.ServiceProviderId)

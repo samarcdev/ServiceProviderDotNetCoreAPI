@@ -151,3 +151,22 @@ When building new features, ALWAYS follow this order:
 - **ALWAYS** provide complete, ready-to-display responses
 - **ALWAYS** include business decision flags in responses when the UI needs to conditionally show/hide elements
 - If a frontend developer asks "where should this logic go?" — the answer is ALWAYS "in the API"
+
+## Booking Create Security Rule (Mandatory)
+
+- `BookingCreateRequest` must accept only user-entered booking inputs (service, pincode, address/contact, schedule, discount code).
+- `BookingCreateRequest` must NOT accept client-calculated money fields:
+  - `BasePrice`
+  - `LocationAdjustmentAmount`
+  - `CalculatedPrice`
+  - `DiscountId`
+  - `DiscountAmount`
+  - `PriceAfterDiscount`
+  - `CgstAmount`
+  - `SgstAmount`
+  - `IgstAmount`
+  - `TotalTaxAmount`
+  - `ServiceChargeAmount`
+  - `PlatformChargeAmount`
+  - `FinalPrice`
+- API service must compute and validate all above values server-side using trusted DB/configuration data.
