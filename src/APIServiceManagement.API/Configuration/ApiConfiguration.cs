@@ -80,11 +80,11 @@ public static class ApiConfiguration
     public static WebApplication ConfigureApiPipeline(this WebApplication app)
     {
         // Configure the HTTP request pipeline.
-        if (app.Environment.IsDevelopment())
-        {
+       // if (app.Environment.IsDevelopment())
+       // {
             app.UseSwagger();
             app.UseSwaggerUI();
-        }
+       // }
 
         app.UseHttpsRedirection();
         app.UseMiddleware<ExceptionHandlingMiddleware>();
