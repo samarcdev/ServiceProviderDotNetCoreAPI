@@ -10,12 +10,14 @@ COPY src/APIServiceManagement.API/APIServiceManagement.API.csproj src/APIService
 COPY src/APIServiceManagement.Application/APIServiceManagement.Application.csproj src/APIServiceManagement.Application/
 COPY src/APIServiceManagement.Domain/APIServiceManagement.Domain.csproj src/APIServiceManagement.Domain/
 COPY src/APIServiceManagement.Infrastructure/APIServiceManagement.Infrastructure.csproj src/APIServiceManagement.Infrastructure/
+COPY ServiceManagementTests/ServiceManagementTests.csproj ServiceManagementTests/
 
 # Restore dependencies
 RUN dotnet restore APIServiceManagement.sln
 
 # Copy all source files
 COPY src/ src/
+COPY ServiceManagementTests/ ServiceManagementTests/
 
 # Build and publish the API project
 WORKDIR /src/src/APIServiceManagement.API
